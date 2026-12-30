@@ -192,17 +192,26 @@ function turnKeyOf(options, anchor) {
   return sid + '|idx' + anchor.index + '|' + anchor.text.slice(0, 80) + '|' + anchor.text.length
 }
 
-function historyContainsPlan(messages, anchorIndex, plan) {
+function historyContainsPlan(messages, anchorIndex, plan, shownPlan) {
   if (!plan) return false
   const norm = (s) => String(s || '').replace(/\s+/g, '')
-  const target = norm(plan)
+  const targets = new Set([norm(plan), norm(shownPlan || '')])
   for (let i = anchorIndex + 1; i < messages.length; i++) {
     const m = messages[i]
     if (!m || m.role !== 'assistant') continue
     if (m.source?.kind !== 'model' || m.source?.provider !== PROVIDER) continue
-    if (Array.isArray(m.content) && m.content.some(b => b && b.type === 'reasoning' && (b.text === plan || norm(b.text) === target))) return true
+    if (Array.isArray(m.content) && m.content.some(b => b && b.type === 'reasoning' && (b.text === plan || b.text === shownPlan || targets.has(norm(b.text))))) return true
   }
   return false
+}
+
+/** 作为 thinking 块显示给用户的规划文本：标出主/副模型，便于一眼看出是谁在规划、谁在接手。 */
+function planThinkingText(cfg, plan) {
+  return [
+    `【协作规划 · 主模型 ${cfg.planner.provider}/${cfg.planner.model}】`,
+    plan,
+    `【规划结束 · 以下由副模型 ${cfg.executor.provider}/${cfg.executor.model} 接手执行】`,
+  ].join('\n')
 }
 
 function planInjectionText(plan) {
@@ -628,7 +637,8 @@ export async function apply(ctx) {
         rememberPlan(key, entry)
       }
       const plan = typeof entry?.plan === 'string' ? entry.plan : ''
-      const planAlreadyInHistory = historyContainsPlan(options.messages, anchor.index, plan)
+      const shownPlan = plan.length > 0 ? planThinkingText(cfg, plan) : ''
+      const planAlreadyInHistory = historyContainsPlan(options.messages, anchor.index, plan, shownPlan)
       const deliverPlan = plan.length > 0 && !planAlreadyInHistory
 
       // 组装执行请求：历史对象原样保留（只修正协作模型自身来源，保住原生回放），计划只追加尾巴。
@@ -640,8 +650,8 @@ export async function apply(ctx) {
       let offset = 0
       if (deliverPlan) {
         yield { type: 'block-start', index: 0, blockType: 'reasoning' }
-        yield { type: 'reasoning-delta', index: 0, text: plan }
-        yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: plan } }
+        yield { type: 'reasoning-delta', index: 0, text: shownPlan }
+        yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: shownPlan } }
         offset = 1
       }
       for await (const chunk of ctx.llm.stream(execReq)) {

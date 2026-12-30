@@ -1,6 +1,6 @@
 {
   "name": "dsh-coop-model",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "DSH 协作模型：主模型先规划（以 thinking 显示），执行模型在同一会话、同一窗口透明接手；不启动子代理。",
