@@ -233,13 +233,12 @@ function rewriteReplayStateForExecutor(replayState, exec) {
   const response = replayState.response
   if (!response || typeof response !== 'object') return replayState
   try {
+    // 跨模型的 thinking 签名不可移植：回放元数据不属于当前执行模型时直接丢弃（内容保留，序列化会自动省略签名）。
     if (response.kind === 'deepseek-messages') {
-      if (response.model === exec.model) return replayState
-      return { ...replayState, response: { ...response, model: exec.model } }
+      return response.model === exec.model ? replayState : undefined
     }
     if (response.kind === 'pi-ai') {
-      if (response.provider === exec.provider && response.model === exec.model) return replayState
-      return { ...replayState, response: { ...response, provider: exec.provider, model: exec.model } }
+      return response.provider === exec.provider && response.model === exec.model ? replayState : undefined
     }
   } catch { /* fall through */ }
   return replayState
@@ -275,6 +274,22 @@ function offsetChunk(chunk, offset, prependBlockTypes) {
     next.replayState = withLeadingBlocks(next.replayState, prependBlockTypes)
   }
   return next
+}
+
+/**
+ * 派生一个独立的 AbortSignal：中断仍随原请求传播，但内层执行请求的 signal 不是外层主请求的同一个实例，
+ * 避免时间线等插件把带计划注入的内层请求误认成会话主请求。
+ */
+function linkSignal(signal) {
+  if (!signal) return { signal: undefined, dispose() {} }
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(signal.reason)
+  if (signal.aborted) controller.abort(signal.reason)
+  else signal.addEventListener('abort', onAbort, { once: true })
+  return {
+    signal: controller.signal,
+    dispose() { signal.removeEventListener('abort', onAbort) },
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,14 +371,17 @@ export async function apply(ctx) {
       signal,
     }
     let text = ''
+    let blockEndText = ''
     let ok = false
     for await (const chunk of ctx.llm.stream(req)) {
       if (chunk.type === 'text-delta') text += chunk.text
-      else if (chunk.type === 'block-end' && chunk.block?.type === 'text') text += chunk.block.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'text') blockEndText += chunk.block.text
       else if (chunk.type === 'finish') ok = chunk.reason?.kind === 'stop' || chunk.reason?.kind === 'max-tokens'
     }
-    if (!ok && !text) return 'plan'
-    return parseGateAnswer(text)
+    // 适配器同时发 text-delta（增量累计=全文）与 block-end（再带全文）：只在没有 delta 时用 block-end 兜底。
+    const answer = (text || blockEndText).trim()
+    if (!ok && !answer) return 'plan'
+    return parseGateAnswer(answer)
   }
 
   // ---- 规划：主模型产出计划 ----
@@ -387,6 +405,7 @@ export async function apply(ctx) {
       const req = {
         provider: plannerRoute.provider,
         model: plannerRoute.model,
+        ...(options.system === undefined ? {} : { system: options.system }),
         messages,
         maxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
@@ -407,16 +426,16 @@ export async function apply(ctx) {
           finished = chunk.reason?.kind === 'stop' || chunk.reason?.kind === 'max-tokens'
           if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') {
             if (!timedOut && options.signal?.aborted) throw new Error('aborted')
-            return { ok: false, text: '' }
+            return { ok: false, text: '', timedOut }
           }
         }
       }
-      if (!finished && !text && !blockEndText) return { ok: false, text: '' }
+      if (!finished && !text && !blockEndText) return { ok: false, text: '', timedOut }
       return { ok: true, text: (text || blockEndText).trim() }
     } catch (error) {
       if (options.signal?.aborted) throw error
       if (!timedOut) warnOnce('planner:' + plannerRoute.provider + '/' + plannerRoute.model, `规划模型调用失败，跳过规划直接执行：${error?.message || error}`)
-      return { ok: false, text: '' }
+      return { ok: false, text: '', timedOut }
     } finally {
       clearTimeout(timer)
       if (options.signal) options.signal.removeEventListener('abort', onAbort)
@@ -470,7 +489,7 @@ export async function apply(ctx) {
     const plannerRoute = cfg.planner
     let result = await runPlanner(cfg, options, options.signal, { withTools: true, reasoningEffort: plannerEffort, plannerRoute })
     // 规划模型有时会直接吐工具调用而不是文本：去掉工具声明再试一次（仅此时才偏离共享前缀，属兜底路径）。
-    if ((!result.ok || result.text.length === 0) && Array.isArray(options.tools) && options.tools.length > 0) {
+    if ((!result.ok || result.text.length === 0) && !result.timedOut && Array.isArray(options.tools) && options.tools.length > 0) {
       if (options.signal?.aborted) throw new Error('aborted')
       result = await runPlanner(cfg, options, options.signal, { withTools: false, reasoningEffort: plannerEffort, plannerRoute })
     }
@@ -537,7 +556,7 @@ export async function apply(ctx) {
     },
 
     async listModels(provider) {
-      let modalities = ['text', 'image']
+      let modalities = ['text']
       try {
         const info = await adapter.resolveModel(provider, MODEL)
         if (Array.isArray(info.inputModalities) && info.inputModalities.length > 0) modalities = [...info.inputModalities]
@@ -624,10 +643,11 @@ export async function apply(ctx) {
           ...(execEffort === undefined ? {} : { reasoningEffort: execEffort }),
         }
       }
-      // 辅助调用（标题、压缩摘要等）不规划，直接交给当前档的执行模型。
+      // 辅助调用（标题、压缩摘要等）不规划，直接交给执行模型，沿用该模型自己的默认思考强度（不套用对话档位映射）。
       if (options.purpose !== undefined) {
         const messages = options.messages.map(m => rewriteOwnSource(m, execRoute))
-        yield* ctx.llm.stream(withExecOptions({ messages }))
+        const { reasoningEffort: _drop, ...rest } = options
+        yield* ctx.llm.stream({ ...rest, messages, provider: execRoute.provider, model: execRoute.model })
         return
       }
       const anchor = findTurnAnchor(options.messages)
@@ -637,6 +657,11 @@ export async function apply(ctx) {
       }
       const key = turnKeyOf(options, anchor)
       let entry = key === undefined ? undefined : planCache.get(key)
+      if (entry !== undefined && key !== undefined) {
+        // LRU：最近使用的回合挪到队尾，避免 24 条满了以后还在用的回合被 FIFO 淘汰。
+        planCache.delete(key)
+        planCache.set(key, entry)
+      }
       if (entry === undefined) {
         entry = await decidePlan(cfg, options, anchor, tier)
         rememberPlan(key, entry)
@@ -651,7 +676,8 @@ export async function apply(ctx) {
       if (deliverPlan) {
         messages.push({ role: 'user', content: [{ type: 'text', text: planInjectionText(plan) }] })
       }
-      const execReq = withExecOptions({ messages })
+      const linked = linkSignal(options.signal)
+      const execReq = withExecOptions({ messages, signal: linked.signal })
       // 首步交接：先输出主模型的规划（thinking），紧接着一行可见的交接标识，然后才是副模型的内容。
       let offset = 0
       const prependBlockTypes = []
@@ -667,8 +693,12 @@ export async function apply(ctx) {
         prependBlockTypes.push('text')
         offset = 2
       }
-      for await (const chunk of ctx.llm.stream(execReq)) {
-        yield offsetChunk(chunk, offset, prependBlockTypes)
+      try {
+        for await (const chunk of ctx.llm.stream(execReq)) {
+          yield offsetChunk(chunk, offset, prependBlockTypes)
+        }
+      } finally {
+        linked.dispose()
       }
     },
   }
@@ -685,14 +715,26 @@ export async function apply(ctx) {
   function readBody(req) {
     return new Promise((resolve, reject) => {
       let data = ''
+      let settled = false
       req.on('data', (chunk) => {
+        if (settled) return
         data += chunk
-        if (data.length > 1_000_000) req.destroy()
+        if (data.length > 1_000_000) {
+          settled = true
+          reject(new Error('请求体过大'))
+          try { req.destroy() } catch { /* ignore */ }
+        }
       })
       req.on('end', () => {
+        if (settled) return
+        settled = true
         try { resolve(data ? JSON.parse(data) : {}) } catch (error) { reject(error) }
       })
-      req.on('error', reject)
+      req.on('error', (error) => {
+        if (settled) return
+        settled = true
+        reject(error)
+      })
     })
   }
 
@@ -747,10 +789,21 @@ export async function apply(ctx) {
     return { planner, executor }
   }
 
-  const apiHandler = async (req, res, next) => {
+  function routeShapeError(label, value) {
+    if (value === undefined) return undefined
+    if (!value || typeof value !== 'object'
+      || typeof value.provider !== 'string' || value.provider.length === 0
+      || typeof value.model !== 'string' || value.model.length === 0) {
+      return `${label}路由格式不正确（需要非空的 provider 与 model）`
+    }
+    if (value.provider === PROVIDER) return `${label}不能选协作模型自己`
+    return undefined
+  }
+
+  // 注意：前缀路由处理器的第三参由宿主传的是连接对端信息（peer），不是 next 中间件，不能当函数调用。
+  const apiHandler = async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     if (!url.pathname.startsWith(API_PREFIX)) {
-      if (typeof next === 'function') return next()
       return json(res, 404, { ok: false, error: 'not found' })
     }
     const route = url.pathname.slice(API_PREFIX.length) || '/'
@@ -779,6 +832,8 @@ export async function apply(ctx) {
       }
       if (req.method === 'POST' && route === '/settings') {
         const body = await readBody(req)
+        const shapeErr = routeShapeError('主模型', body?.planner) || routeShapeError('副模型', body?.executor)
+        if (shapeErr) return json(res, 400, { ok: false, error: shapeErr, settings: current })
         const next = normalizeSettings(body, current)
         let err = await validateRoute(next.planner) || await validateRoute(next.executor)
         if (!err) {
