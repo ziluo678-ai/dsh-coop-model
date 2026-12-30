@@ -205,6 +205,11 @@ function historyContainsPlan(messages, anchorIndex, plan, shownPlan) {
   return false
 }
 
+/** 交接处的轻量标识：位于主模型规划（thinking）之后、副模型内容之前，标出谁规划、谁接手。 */
+function collabMarkerText(cfg) {
+  return `—— 主模型 ${cfg.planner.provider}/${cfg.planner.model} 规划完成 · 副模型 ${cfg.executor.provider}/${cfg.executor.model} 接手 ——`
+}
+
 /** 作为 thinking 块显示给用户的规划文本：标出主/副模型，便于一眼看出是谁在规划、谁在接手。 */
 function planThinkingText(cfg, plan) {
   return [
@@ -256,18 +261,18 @@ function rewriteOwnSource(message, exec) {
   }
 }
 
-function withLeadingReasoningBlock(replayState) {
+function withLeadingBlocks(replayState, entries) {
   if (!replayState || typeof replayState !== 'object') return replayState
-  if (!Array.isArray(replayState.blocks)) return replayState
-  return { ...replayState, blocks: [{ type: 'reasoning' }, ...replayState.blocks] }
+  if (!Array.isArray(replayState.blocks) || !Array.isArray(entries) || entries.length === 0) return replayState
+  return { ...replayState, blocks: [...entries.map(type => ({ type })), ...replayState.blocks] }
 }
 
-function offsetChunk(chunk, offset, prependReasoningEntry) {
+function offsetChunk(chunk, offset, prependBlockTypes) {
   if (!chunk || typeof chunk !== 'object') return chunk
   const next = { ...chunk }
   if (offset > 0 && typeof next.index === 'number') next.index = next.index + offset
-  if (next.type === 'finish' && prependReasoningEntry && next.replayState !== undefined) {
-    next.replayState = withLeadingReasoningBlock(next.replayState)
+  if (next.type === 'finish' && Array.isArray(prependBlockTypes) && prependBlockTypes.length > 0 && next.replayState !== undefined) {
+    next.replayState = withLeadingBlocks(next.replayState, prependBlockTypes)
   }
   return next
 }
@@ -647,15 +652,23 @@ export async function apply(ctx) {
         messages.push({ role: 'user', content: [{ type: 'text', text: planInjectionText(plan) }] })
       }
       const execReq = withExecOptions({ messages })
+      // 首步交接：先输出主模型的规划（thinking），紧接着一行可见的交接标识，然后才是副模型的内容。
       let offset = 0
+      const prependBlockTypes = []
       if (deliverPlan) {
         yield { type: 'block-start', index: 0, blockType: 'reasoning' }
         yield { type: 'reasoning-delta', index: 0, text: shownPlan }
         yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: shownPlan } }
-        offset = 1
+        prependBlockTypes.push('reasoning')
+        const marker = collabMarkerText(cfg)
+        yield { type: 'block-start', index: 1, blockType: 'text' }
+        yield { type: 'text-delta', index: 1, text: marker }
+        yield { type: 'block-end', index: 1, block: { type: 'text', text: marker } }
+        prependBlockTypes.push('text')
+        offset = 2
       }
       for await (const chunk of ctx.llm.stream(execReq)) {
-        yield offsetChunk(chunk, offset, deliverPlan)
+        yield offsetChunk(chunk, offset, prependBlockTypes)
       }
     },
   }
