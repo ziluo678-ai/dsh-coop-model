@@ -1,0 +1,5 @@
+# 协作模型（coop-model）bundle 层：插入宿主插件行。
+# 模型选择、规划超时等都可在 设置 → 协作模型 页面里改，保存即生效。
+- insert:
+    - id: coop-model
+      name: dsh-coop-model
